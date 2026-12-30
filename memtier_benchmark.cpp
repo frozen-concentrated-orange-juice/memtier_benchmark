@@ -941,6 +941,8 @@ static const char *get_protocol_name(enum PROTOCOL_TYPE type)
         return "memcache_binary";
     else if (type == PROTOCOL_MEMCACHE_META)
         return "memcache_meta";
+    else if (type == PROTOCOL_AKVP)
+        return "akvp";
     else
         return "none";
 }
@@ -1704,8 +1706,8 @@ static bool verify_cluster_option(struct benchmark_config *cfg)
     } else if (cfg->wait_ratio.is_defined()) {
         fprintf(stderr, "error: cluster mode dose not support wait-ratio option.\n");
         return false;
-    } else if (!is_redis_protocol(cfg->protocol)) {
-        fprintf(stderr, "error: cluster mode supported only in redis protocol.\n");
+    } else if (!is_cluster_capable_protocol(cfg->protocol)) {
+        fprintf(stderr, "error: cluster mode supported only in redis and akvp protocols.\n");
         return false;
     } else if (cfg->unix_socket) {
         fprintf(stderr, "error: cluster mode dose not support unix-socket option.\n");
@@ -2145,9 +2147,11 @@ static int config_parse_args(int argc, char *argv[], struct benchmark_config *cf
                 cfg->protocol = PROTOCOL_MEMCACHE_BINARY;
             } else if (strcmp(optarg, "memcache_meta") == 0) {
                 cfg->protocol = PROTOCOL_MEMCACHE_META;
+            } else if (strcmp(optarg, "akvp") == 0) {
+                cfg->protocol = PROTOCOL_AKVP;
             } else {
                 fprintf(stderr, "error: supported protocols are 'memcache_text', 'memcache_binary', "
-                                "'memcache_meta', 'redis', 'resp2' and 'resp3'.\n");
+                                "'memcache_meta', 'redis', 'resp2', 'resp3' and 'akvp'.\n");
                 return -1;
             }
             break;
@@ -3192,6 +3196,13 @@ static int config_parse_args(int argc, char *argv[], struct benchmark_config *cf
     // the transaction pin model assumes all commands in a rotation target
     // the same (primary) shard connection; routing reads to replicas inside
     // a MULTI/EXEC block would break the atomicity guarantee.
+    // AKVP v1 uses per-shard direct client ports (even in standalone multi-shard
+    // mode) with zero server-side cross-shard forwarding, so always enable
+    // topology-aware shard routing via cluster_client.
+    if (cfg->protocol == PROTOCOL_AKVP) {
+        cfg->cluster_mode = true;
+    }
+
     if (cfg->transaction && cfg->read_preference != rp_primary) {
         fprintf(stderr, "error: --transaction and --read-preference != primary are mutually exclusive. "
                         "MULTI/EXEC blocks must run on the same primary connection; routing reads "
@@ -3237,6 +3248,17 @@ static int config_parse_args(int argc, char *argv[], struct benchmark_config *cf
         (cfg->wait_ratio.is_defined() || cfg->arbitrary_commands->is_defined())) {
         fprintf(stderr, "error: memcache_meta does not support --wait-ratio or --command.\n");
         return -1;
+    }
+
+    if (cfg->protocol == PROTOCOL_AKVP) {
+        if (cfg->wait_ratio.is_defined() || cfg->arbitrary_commands->is_defined() || cfg->monitor_input != NULL) {
+            fprintf(stderr, "error: akvp does not support --wait-ratio, --command, or --monitor-input.\n");
+            return -1;
+        }
+        if (cfg->authenticate != NULL || cfg->select_db != 0 || cfg->data_offset != 0) {
+            fprintf(stderr, "error: akvp does not support --authenticate, --select-db, or --data-offset.\n");
+            return -1;
+        }
     }
 
 #ifdef HAVE_EVHTTP
@@ -3295,7 +3317,9 @@ void usage()
         "  -6  --ipv6                     Force IPv6 address resolution.\n"
         "  -P, --protocol=PROTOCOL        Protocol to use (default: redis).\n"
         "                                 other supported protocols are resp2, resp3, memcache_text, "
-        "memcache_binary and memcache_meta.\n"
+        "memcache_binary, memcache_meta and akvp.\n"
+        "                                 akvp is the atoll-kv native binary protocol (AKVP v1, auto-enables "
+        "shard-aware TOPOLOGY routing).\n"
         "                                 memcache_meta is the modern Memcached meta-command protocol "
         "(memcached 1.6.10+).\n"
         "                                 Each meta operation includes an mn no-op terminator.\n"

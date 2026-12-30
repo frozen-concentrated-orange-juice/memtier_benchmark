@@ -210,6 +210,8 @@ request::request(request_type type, unsigned int size, struct timeval *sent_time
         m_claimed_by_retry(false),
         m_asking(false),
         m_replies(1),
+        m_request_id(0),
+        m_has_request_id(false),
         m_serialized(NULL),
         m_serialized_len(0),
         m_key(NULL),
@@ -395,7 +397,7 @@ shard_connection::shard_connection(unsigned int id, connections_manager *conns_m
     m_protocol = abs_protocol->clone();
     assert(m_protocol != NULL);
 
-    m_pipeline = new std::queue<request *>;
+    m_pipeline = new std::deque<request *>;
     assert(m_pipeline != NULL);
 
     if (m_config->retry_on_error) {
@@ -469,7 +471,7 @@ shard_connection::~shard_connection()
         // below.
         while (!m_pipeline->empty()) {
             delete m_pipeline->front();
-            m_pipeline->pop();
+            m_pipeline->pop_front();
         }
         delete m_pipeline;
         m_pipeline = NULL;
@@ -750,7 +752,10 @@ int shard_connection::connect(struct connect_info *addr)
     // set required setup commands
     m_authentication = m_config->authenticate ? setup_none : setup_done;
     m_db_selection = m_config->select_db ? setup_none : setup_done;
-    m_hello = (m_config->protocol == PROTOCOL_RESP2 || m_config->protocol == PROTOCOL_RESP3) ? setup_none : setup_done;
+    m_hello = (m_config->protocol == PROTOCOL_RESP2 || m_config->protocol == PROTOCOL_RESP3 ||
+               m_config->protocol == PROTOCOL_AKVP)
+                  ? setup_none
+                  : setup_done;
     // Replica connections need READONLY before they will serve user reads;
     // cluster mode only (standalone replicas need a different ladder per P2
     // design brief). Re-armed on every reconnect because the flag is
@@ -1156,7 +1161,7 @@ const char *shard_connection::get_last_request_type()
 request *shard_connection::pop_req()
 {
     request *req = m_pipeline->front();
-    m_pipeline->pop();
+    m_pipeline->pop_front();
     m_front_replies = 0;
     m_front_extra_replies = 0;
     m_front_bytes = 0;
@@ -1171,9 +1176,35 @@ request *shard_connection::pop_req()
     return req;
 }
 
+request *shard_connection::pop_req_by_id(uint32_t req_id)
+{
+    if (m_pipeline->empty()) return NULL;
+
+    // Fast path: reply matches the pipeline front (in-order).
+    request *front = m_pipeline->front();
+    if (front->m_has_request_id && front->m_request_id == req_id) {
+        return pop_req();
+    }
+
+    for (std::deque<request *>::iterator it = m_pipeline->begin() + 1; it != m_pipeline->end(); ++it) {
+        request *req = *it;
+        if (req->m_has_request_id && req->m_request_id == req_id) {
+            m_pipeline->erase(it);
+            m_pending_resp.fetch_sub(1, std::memory_order_relaxed);
+            assert(m_pending_resp.load(std::memory_order_relaxed) >= 0);
+            return req;
+        }
+    }
+    return NULL;
+}
+
 void shard_connection::push_req(request *req)
 {
-    m_pipeline->push(req);
+    if (m_protocol != NULL && m_protocol->supports_request_id() && !req->m_has_request_id) {
+        req->m_request_id = m_protocol->get_last_sent_request_id();
+        req->m_has_request_id = true;
+    }
+    m_pipeline->push_back(req);
     if (m_config->request_timeout > 0) {
         // The m_pending_resp check must stay before the fetch_add below: it
         // detects a push to an idle pipeline.
@@ -1382,6 +1413,13 @@ void shard_connection::replay_request(request *req)
         static const char ASKING_CMD[] = "*1\r\n$6\r\nASKING\r\n";
         evbuffer_add(out, ASKING_CMD, sizeof(ASKING_CMD) - 1);
         push_req(new request(rt_asking, 0, NULL, 0));
+    }
+    if (m_protocol->supports_request_id()) {
+        uint32_t new_id = 0;
+        if (m_protocol->rewrite_replay_request_id(req->m_serialized, req->m_serialized_len, &new_id)) {
+            req->m_request_id = new_id;
+            req->m_has_request_id = true;
+        }
     }
     evbuffer_add(out, req->m_serialized, req->m_serialized_len);
     m_protocol->prepare_request_replay(req->m_type == rt_get, req->m_keys);
@@ -1757,7 +1795,7 @@ void shard_connection::process_response(void)
         // DISCARD, an aborted or WATCH-failed EXEC, or any other reply that is
         // not an error ends the transaction without them. Other errors (WATCH
         // or MULTI inside MULTI) leave the transaction open.
-        if (!m_pipeline->empty()) {
+        if (!m_pipeline->empty() && !r->has_request_id()) {
             unsigned int replies = m_pipeline->front()->m_replies;
             // An aggregate holding an error element (an EXEC) is not an error reply.
             const bool top_error = r->is_error() && r->get_top_array_len() < 0;
@@ -1782,7 +1820,19 @@ void shard_connection::process_response(void)
             r->set_total_len(r->get_total_len() + m_front_bytes);
         }
 
-        request *req = pop_req();
+        request *req = NULL;
+        if (r->has_request_id()) {
+            req = pop_req_by_id(r->get_request_id());
+            if (req == NULL) {
+                benchmark_error_log("error: unexpected response request_id=%u (pending=%zu) on %s\n",
+                                    r->get_request_id(), m_pipeline->size(), get_readable_id());
+                report_connection_stage_failure("unexpected response request_id");
+                attempt_reconnect("protocol error");
+                return;
+            }
+        } else {
+            req = pop_req();
+        }
         switch (req->m_type) {
         case rt_auth:
             if (r->is_error()) {
@@ -1819,10 +1869,9 @@ void shard_connection::process_response(void)
             }
             break;
         case rt_cluster_slots:
-            if (r->get_mbulk_value() == NULL || r->get_mbulk_value()->mbulks_elements.size() == 0) {
+            if (!m_protocol->has_cluster_topology()) {
                 benchmark_error_log("cluster slot failed.\n");
-                report_connection_stage_failure("CLUSTER SLOTS failed (server returned empty or non-cluster reply; "
-                                                "is the server actually cluster-enabled?)");
+                report_connection_stage_failure("CLUSTER SLOTS / TOPOLOGY failed (server returned empty or non-cluster reply)");
                 restore_cluster_slots_value_policy();
                 retry_cluster_slots_after_error();
                 error = true;
@@ -1974,7 +2023,7 @@ void shard_connection::process_response(void)
                 break;
             }
             benchmark_debug_log("server %s: handled response (first line): %s, %d hits, %d misses\n", get_readable_id(),
-                                r->get_status(), r->get_hits(), req->m_keys - r->get_hits());
+                                r->get_status() ? r->get_status() : "", r->get_hits(), req->m_keys - r->get_hits());
 
             m_conns_manager->handle_response(m_id, now, req, r);
             // After handle_response(): that is where a retryable error claims
@@ -2452,10 +2501,13 @@ void shard_connection::schedule_fill(void)
     if (m_connection_state != conn_connected || m_bev == NULL) {
         return;
     }
-    // Re-enable I/O in case fill_pipeline silenced this connection while it
-    // was blocked by transaction-mode hold_pipeline.
-    bufferevent_enable(m_bev, EV_READ | EV_WRITE);
-    m_bev_paused = false;
+    // Re-enable I/O only when fill_pipeline actually paused this connection.
+    // Matches fill_pipeline() and rearm_readonly() and avoids unconditional
+    // bufferevent_enable() / BEV_LOCK churn on active connections.
+    if (m_bev_paused) {
+        bufferevent_enable(m_bev, EV_READ | EV_WRITE);
+        m_bev_paused = false;
+    }
     if (m_deferred_fill_timer == NULL) {
         m_deferred_fill_timer = event_new(m_event_base, -1, 0, deferred_fill_pipeline_cb, this);
         if (m_deferred_fill_timer == NULL) {

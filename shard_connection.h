@@ -21,6 +21,7 @@
 
 #include <atomic>
 #include <climits>
+#include <deque>
 #include <queue>
 #include <string>
 #include "platform_compat.h"
@@ -100,6 +101,11 @@ struct request
     // Replies the server sends for this request (several for a multi-channel
     // SUBSCRIBE); it is popped at the last one.
     unsigned int m_replies;
+
+    // Protocol-level request correlation ID (used by protocols like AKVP v1
+    // that multiplex out-of-order replies on a single pipelined connection).
+    uint32_t m_request_id;
+    bool m_has_request_id;
 
     // Captured serialized command bytes for resend. Owned; freed in dtor.
     // NULL/0 when retry is disabled or capture failed. Stored as opaque protocol
@@ -223,6 +229,11 @@ public:
         if (m_cluster_slots != setup_sent) m_cluster_slots = setup_none;
     }
     void schedule_fill(void);
+    bool is_bev_paused() const { return m_bev_paused; }
+    bool is_deferred_fill_pending() const
+    {
+        return m_deferred_fill_timer != NULL && evtimer_pending(m_deferred_fill_timer, NULL);
+    }
     bool has_request_rate_budget() const;
 
     enum setup_state get_cluster_slots_state() { return m_cluster_slots; }
@@ -250,7 +261,11 @@ public:
     // Topology role accessors. Defaults to role_primary; cluster_client flips
     // replicas to role_replica after CLUSTER SLOTS reveals them.
     enum shard_role get_role() const { return m_role; }
-    void set_role(enum shard_role role) { m_role = role; }
+    void set_role(enum shard_role role)
+    {
+        m_role = role;
+        if (m_protocol != NULL) m_protocol->set_allow_follower_read(role == role_replica);
+    }
     bool is_replica() const { return m_role == role_replica; }
     // --transaction: a MULTI was written and its EXEC/DISCARD not yet.
     bool is_multi_open() const { return m_multi_open; }
@@ -434,6 +449,7 @@ private:
     bool peer_client_has_any_setup_in_progress() const;
 
     request *pop_req();
+    request *pop_req_by_id(uint32_t req_id);
     void push_req(request *req);
 
     void process_response(void);
@@ -470,7 +486,7 @@ private:
     struct event *m_event_timer;
 
     abstract_protocol *m_protocol;
-    std::queue<request *> *m_pipeline;
+    std::deque<request *> *m_pipeline;
     unsigned int m_request_per_cur_interval; // number requests to send during the current interval
     unsigned int m_request_rate_phase_microsecond;
     bool m_request_rate_phase_pending;

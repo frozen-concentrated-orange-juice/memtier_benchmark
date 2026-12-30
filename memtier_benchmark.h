@@ -57,6 +57,7 @@ enum PROTOCOL_TYPE
     PROTOCOL_MEMCACHE_TEXT,
     PROTOCOL_MEMCACHE_BINARY,
     PROTOCOL_MEMCACHE_META,
+    PROTOCOL_AKVP,
 };
 
 // ---------------------------------------------------------------------------
@@ -296,6 +297,14 @@ struct benchmark_config
 extern void benchmark_log_file_line(int level, const char *filename, unsigned int line, const char *fmt, ...);
 extern void benchmark_log(int level, const char *fmt, ...);
 bool is_redis_protocol(enum PROTOCOL_TYPE type);
+inline bool is_akvp_protocol(enum PROTOCOL_TYPE type)
+{
+    return type == PROTOCOL_AKVP;
+}
+inline bool is_cluster_capable_protocol(enum PROTOCOL_TYPE type)
+{
+    return is_redis_protocol(type) || is_akvp_protocol(type);
+}
 
 // ---------------------------------------------------------------------------
 // Connection-stage supervisor (Phase 1 of #426)

@@ -155,6 +155,8 @@ protected:
     unsigned int m_total_len;
     unsigned int m_hits;
     bool m_error;
+    uint32_t m_request_id;
+    bool m_has_request_id;
     // Declared element count of the reply's top-level aggregate (* array, %
     // map, ~ set), captured once per response from the header line. -1 means
     // the top-level reply was not such an aggregate (a scalar, bulk, error, or
@@ -187,6 +189,10 @@ public:
 
     void set_total_len(unsigned int total_len);
     unsigned int get_total_len(void);
+
+    void set_request_id(uint32_t req_id);
+    bool has_request_id(void) const;
+    uint32_t get_request_id(void) const;
 
     void incr_hits(void);
     unsigned int get_hits(void);
@@ -276,6 +282,20 @@ public:
     // m_resp3 (negotiated protocol version) is intentionally NOT touched -- a
     // TCP flap should not roll back the HELLO 3 negotiation result.
     virtual void reset_state();
+    virtual bool has_cluster_topology(void)
+    {
+        return m_last_response.get_mbulk_value() != NULL && !m_last_response.get_mbulk_value()->mbulks_elements.empty();
+    }
+    virtual void set_allow_follower_read(bool allow) { (void) allow; }
+    virtual bool supports_request_id(void) const { return false; }
+    virtual uint32_t get_last_sent_request_id(void) const { return 0; }
+    virtual bool rewrite_replay_request_id(char *data, size_t len, uint32_t *out_req_id)
+    {
+        (void) data;
+        (void) len;
+        (void) out_req_id;
+        return false;
+    }
     virtual int select_db(int db) = 0;
     virtual int authenticate(const char *credentials) = 0;
     virtual int configure_protocol(enum PROTOCOL_TYPE type) = 0;

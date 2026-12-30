@@ -89,6 +89,58 @@ public:
         check(!hold_pipeline(1), "one completed reply allows production to resume");
         m_reqs_generated = m_reqs_processed = 0;
     }
+    void check_pipelined_backpressure()
+    {
+        check(m_connections.size() == 2, "two-shard pipelined backpressure fixture");
+        check(m_config->requests == 0 && m_config->pipeline == 16 && m_config->monitor_input == NULL,
+              "pipelined backpressure fixture uses pipeline=16 without monitor input");
+        // Real memtier_benchmark.cpp always allocates an empty monitor_command_list
+        // even when --monitor-input is not passed; ensure an empty list still gets
+        // the 4x pipelined budget.
+        monitor_command_list empty_monitor;
+        m_config->monitor_commands = &empty_monitor;
+        // 1 * pipeline * N = 32 must NOT hold production; a shard refilling from
+        // an empty pool needs headroom to generate cross-shard keys without
+        // fragmenting its own batch.
+        m_reqs_generated = 32;
+        m_reqs_processed = 0;
+        check(!hold_pipeline(1), "pipelined producer is not held at 1x pipeline * N");
+        m_reqs_generated = 127;
+        check(!hold_pipeline(1), "pipelined producer is not held below 4x pipeline * N");
+        m_reqs_generated = 128;
+        check(hold_pipeline(1), "pipelined producer pauses at 4x pipeline * N cap");
+        m_key_index_pools[1]->push(SET_CMD_IDX);
+        m_key_index_pools[1]->push(1);
+        check(!hold_pipeline(1), "shard with pooled keys may still drain at cap");
+        m_key_index_pools[1]->pop();
+        m_key_index_pools[1]->pop();
+
+        // Monitor input keeps the strict 1x cap regardless of pipeline depth so
+        // staged monitor commands do not accumulate queue-residence latency.
+        m_config->monitor_input = "monitor.txt";
+        m_reqs_generated = 32;
+        check(hold_pipeline(1), "monitor input keeps strict 1x pipeline * N cap at pipeline > 1");
+        m_config->monitor_input = NULL;
+        m_config->monitor_commands = NULL;
+        m_reqs_generated = m_reqs_processed = 0;
+    }
+    void route_all_slots_to_second_shard()
+    {
+        m_slot_to_shard_group.assign(m_slot_to_shard_group.size(), 1);
+    }
+    void wait_until_connected(unsigned int conn_id)
+    {
+        for (int i = 0; i < 64 && m_connections[conn_id]->get_connection_state() != conn_connected; i++) {
+            event_base_loop(m_event_base, EVLOOP_ONCE);
+        }
+        check(m_connections[conn_id]->get_connection_state() == conn_connected,
+              "second shard reached conn_connected");
+    }
+    get_key_response push_cross_shard_key(unsigned int from_conn_id, unsigned int command_index)
+    {
+        unsigned long long key_index = 0;
+        return get_key_for_conn(command_index, from_conn_id, &key_index);
+    }
     explicit transaction_client(client_group *group) : cluster_client(group)
     {
         m_key_index_pools.push_back(new key_index_pool);
@@ -477,6 +529,110 @@ int main()
     check(WSAStartup(MAKEWORD(2, 2), &data) == 0, "Winsock startup");
 #endif
     check_monitor_backpressure();
+    // Verify pipelined hold_pipeline headroom + cross-shard wakeup gating.
+    {
+        evutil_socket_t listener = socket(AF_INET, SOCK_STREAM, 0);
+        check(listener != static_cast<evutil_socket_t>(-1), "coalescing listener socket");
+        sockaddr_in address = {};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t address_len = sizeof(address);
+        check(bind(listener, (sockaddr *) &address, sizeof(address)) == 0 && listen(listener, 4) == 0 &&
+                  getsockname(listener, (sockaddr *) &address, &address_len) == 0,
+              "coalescing listener bound");
+        const std::string port = std::to_string(ntohs(address.sin_port));
+
+        // 1) hold_pipeline() 4x cap for pipeline > 1 (non-monitor) vs 1x cap for monitor.
+        {
+            arbitrary_command_list commands;
+            abstract_protocol *protocol = protocol_factory(PROTOCOL_REDIS_DEFAULT);
+            make_transaction_commands(commands, protocol);
+            benchmark_config config = {};
+            make_transaction_config(config, commands);
+            config.transaction = false;
+            config.pipeline = 16;
+            object_generator generator(commands.size());
+            generator.set_data_size_fixed(1);
+            generator.set_key_prefix("key-");
+            generator.set_key_range(1, 100);
+            {
+                client_group group(&config, protocol, &generator);
+                transaction_client client(&group);
+                client.route_slot_to_second_shard(protocol, key_slot("key-1"), port.c_str());
+                client.check_pipelined_backpressure();
+            }
+            delete protocol;
+        }
+
+        // 2) get_key_for_conn() wakeup gating: partial pipeline waits for enough
+        //    pooled keys to fill the remaining slots; full pipeline skips wakeup;
+        //    idle connection wakes immediately.
+        {
+            arbitrary_command_list commands;
+            abstract_protocol *protocol = protocol_factory(PROTOCOL_REDIS_DEFAULT);
+            benchmark_config config = {};
+            config.arbitrary_commands = &commands;
+            config.clients = config.threads = 1;
+            config.pipeline = 4;
+            config.ratio.a = 1;
+            config.ratio.b = 1;
+            config.key_pattern = "S:S";
+            config.protocol = PROTOCOL_REDIS_DEFAULT;
+            config.cluster_mode = true;
+            object_generator generator(2);
+            generator.set_data_size_fixed(1);
+            generator.set_key_prefix("key-");
+            generator.set_key_range(1, 100);
+            {
+                client_group group(&config, protocol, &generator);
+                transaction_client client(&group);
+                client.route_slot_to_second_shard(protocol, key_slot("key-1"), port.c_str());
+                client.route_all_slots_to_second_shard();
+                shard_connection *second = client.get_connections()[1];
+                // Arm CLUSTER SLOTS so BEV_EVENT_CONNECTED sends exactly 1 setup
+                // request and stops, leaving pending == 1 (< pipeline=4).
+                second->set_cluster_slots();
+                client.wait_until_connected(1);
+                check(second->get_pending_resp() == 1, "connected second shard has 1 pending setup req");
+                check(!second->is_deferred_fill_pending(), "no deferred fill pending initially");
+
+                // Pushing 1 and 2 keys (< pipeline - pending == 3) must NOT arm wakeup.
+                check(client.push_cross_shard_key(0, SET_CMD_IDX) == available_for_other_conn,
+                      "1st key routed to second shard");
+                check(!second->is_deferred_fill_pending(), "partial pool (1/3) does not wake busy sibling");
+                check(client.push_cross_shard_key(0, SET_CMD_IDX) == available_for_other_conn,
+                      "2nd key routed to second shard");
+                check(!second->is_deferred_fill_pending(), "partial pool (2/3) does not wake busy sibling");
+                // 3rd key completes remaining pipeline slots (3 >= 4 - 1) -> wakes sibling.
+                check(client.push_cross_shard_key(0, SET_CMD_IDX) == available_for_other_conn,
+                      "3rd key routed to second shard");
+                check(second->is_deferred_fill_pending(), "full coalesced batch (3/3) wakes sibling");
+            }
+            // Full pipeline (pending == pipeline) must never arm wakeup; idle (pending == 0) wakes on 1st key.
+            {
+                client_group group(&config, protocol, &generator);
+                transaction_client client(&group);
+                client.route_slot_to_second_shard(protocol, key_slot("key-1"), port.c_str());
+                client.route_all_slots_to_second_shard();
+                client.wait_until_connected(1);
+                shard_connection *second = client.get_connections()[1];
+                check(second->get_pending_resp() == 4, "second shard filled to full pipeline (4/4)");
+                check(!second->is_deferred_fill_pending(), "no deferred fill pending initially (4/4)");
+                check(client.push_cross_shard_key(0, SET_CMD_IDX) == available_for_other_conn,
+                      "key routed to full sibling");
+                check(!second->is_deferred_fill_pending(), "full sibling (pending == pipeline) is not woken");
+
+                // Drop pending to 0 (idle) -> next cross-shard push wakes immediately.
+                second->drop_pending_requests();
+                check(second->get_pending_resp() == 0, "second shard is now idle");
+                check(client.push_cross_shard_key(0, SET_CMD_IDX) == available_for_other_conn,
+                      "key routed to idle sibling");
+                check(second->is_deferred_fill_pending(), "idle sibling (pending == 0) wakes immediately");
+            }
+            delete protocol;
+        }
+        evutil_closesocket(listener);
+    }
     check_pin_release(1);
     check_pin_release(1221322);
     check_repin_routes_to_staged_owner(1);

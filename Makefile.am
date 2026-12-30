@@ -68,7 +68,7 @@ memtier_benchmark_SOURCES = \
 	run_stats_types.cpp run_stats_types.h latency_percentiles.h \
 	run_stats.cpp run_stats.h latency_histogram.h \
 	JSON_handler.cpp JSON_handler.h utf8.cpp utf8.h \
-	protocol.cpp protocol.h keylist_growth.h libmemcached_protocol/binary.h libmemcached_protocol/vbucket.h \
+	protocol.cpp protocol.h akvp_protocol.cpp akvp_protocol.h keylist_growth.h libmemcached_protocol/binary.h libmemcached_protocol/vbucket.h \
 	obj_gen.cpp obj_gen.h \
 	item.cpp item.h \
 	file_io.cpp file_io.h \
@@ -126,19 +126,33 @@ libevent_read_cap_test_LDADD = $(memtier_benchmark_LDADD)
 
 # Exact Redis command framing through the production serializer.
 check_PROGRAMS += redis_protocol_test
-redis_protocol_test_SOURCES = tests/unit/redis_protocol_test.cpp protocol.cpp protocol.h
+redis_protocol_test_SOURCES = tests/unit/redis_protocol_test.cpp protocol.cpp protocol.h akvp_protocol.cpp akvp_protocol.h
 redis_protocol_test_CPPFLAGS = -I$(srcdir) $(memtier_benchmark_CPPFLAGS)
 redis_protocol_test_CXXFLAGS = -std=c++11 -Wall -Werror=vla -g
 redis_protocol_test_LDADD = $(memtier_benchmark_LDADD)
 
+# AKVP v1 wire codec, rapidhash v3 golden vectors, and response parser.
+check_PROGRAMS += akvp_protocol_test
+akvp_protocol_test_SOURCES = tests/unit/akvp_protocol_test.cpp protocol.cpp protocol.h akvp_protocol.cpp akvp_protocol.h
+akvp_protocol_test_CPPFLAGS = -I$(srcdir) $(memtier_benchmark_CPPFLAGS)
+akvp_protocol_test_CXXFLAGS = -std=c++11 -Wall -Werror=vla -g
+akvp_protocol_test_LDADD = $(memtier_benchmark_LDADD)
+
+# AKVP v1 out-of-order pipelined reply matching by request_id in shard_connection.
+check_PROGRAMS += akvp_ooo_pipeline_test
+akvp_ooo_pipeline_test_SOURCES = tests/unit/akvp_ooo_pipeline_test.cpp
+akvp_ooo_pipeline_test_CPPFLAGS = -I$(srcdir) $(memtier_benchmark_CPPFLAGS)
+akvp_ooo_pipeline_test_CXXFLAGS = -std=c++11 -Wall -Werror=vla -g
+akvp_ooo_pipeline_test_LDADD = $(filter-out memtier_benchmark-memtier_benchmark.$(OBJEXT),$(memtier_benchmark_OBJECTS)) $(memtier_benchmark_LDADD)
+
 # memcache text replies, including lines shorter than the parser's keywords.
 check_PROGRAMS += memcache_text_test
-memcache_text_test_SOURCES = tests/unit/memcache_text_test.cpp protocol.cpp protocol.h
+memcache_text_test_SOURCES = tests/unit/memcache_text_test.cpp protocol.cpp protocol.h akvp_protocol.cpp akvp_protocol.h
 memcache_text_test_CPPFLAGS = -I$(srcdir) $(memtier_benchmark_CPPFLAGS)
 memcache_text_test_CXXFLAGS = -std=c++11 -Wall -Werror=vla -g
 memcache_text_test_LDADD = $(memtier_benchmark_LDADD)
 
-memcache_meta_test_SOURCES = tests/unit/memcache_meta_test.cpp protocol.cpp protocol.h
+memcache_meta_test_SOURCES = tests/unit/memcache_meta_test.cpp protocol.cpp protocol.h akvp_protocol.cpp akvp_protocol.h
 memcache_meta_test_CPPFLAGS = -I$(srcdir) $(memtier_benchmark_CPPFLAGS)
 memcache_meta_test_CXXFLAGS = -std=c++11 -Wall -Werror=vla -g
 memcache_meta_test_LDADD = $(memtier_benchmark_LDADD)
@@ -391,7 +405,7 @@ memtier_fuzz_ldadd      = $(LIBEVENT_LIBS) -lpthread -lz
 
 memtier_fuzz_shared_sources = \
     config_types.cpp config_types.h \
-    protocol.cpp protocol.h \
+    protocol.cpp protocol.h akvp_protocol.cpp akvp_protocol.h \
     command_meta.cpp command_meta.h command_meta_data.h \
     tests/fuzz/fuzz_stubs.cpp
 

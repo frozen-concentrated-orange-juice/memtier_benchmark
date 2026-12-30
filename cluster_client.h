@@ -100,6 +100,10 @@ protected:
     // Indices are stable within a topology refresh: handle_cluster_slots() rebuilds the
     // vector each call so groups stay in step with the rest of the rewritten map.
     std::vector<shard_group> m_shard_groups;
+    // Total partition count: 16384 for Redis Cluster hash slots, or tablet_count for AKVP v1.
+    unsigned int m_partition_count;
+    // Pre-mixed rapidhash v3 seed negotiated via AKVP TOPOLOGY (unused for Redis).
+    uint64_t m_akvp_premixed_seed;
     // --transaction: shard connection that owns the in-flight rotation of
     // --command entries. -1 = no pin (rotation has not started or just ended).
     // The pin is established when the first command of a fresh rotation is
@@ -272,6 +276,10 @@ protected:
     // Slot of the generated key as cmd sends it, including any text around
     // __key__ in its key argument.
     unsigned int calc_arbitrary_key_hslot(const arbitrary_command &cmd);
+    // Protocol-aware partition lookup (CRC16 hash slot for Redis, rapidhash v3 tablet for AKVP v1).
+    unsigned int calc_key_partition(const char *key, size_t length) const;
+    // Commit an AKVP v1 TOPOLOGY snapshot into m_shard_groups / m_slot_to_shard_group.
+    bool handle_akvp_topology(unsigned int conn_id);
 
 public:
     cluster_client(client_group *group);

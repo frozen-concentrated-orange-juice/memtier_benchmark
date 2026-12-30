@@ -31,6 +31,7 @@
 #endif
 
 #include "protocol.h"
+#include "akvp_protocol.h"
 #include "keylist_growth.h"
 #include "memtier_benchmark.h"
 #include "libmemcached_protocol/binary.h"
@@ -76,8 +77,11 @@ protocol_response::protocol_response() :
         m_mbulk_value(NULL),
         m_value(NULL),
         m_value_len(0),
+        m_total_len(0),
         m_hits(0),
         m_error(false),
+        m_request_id(0),
+        m_has_request_id(false),
         m_top_array_len(-1)
 {
 }
@@ -131,6 +135,22 @@ void protocol_response::set_total_len(unsigned int total_len)
 unsigned int protocol_response::get_total_len(void)
 {
     return m_total_len;
+}
+
+void protocol_response::set_request_id(uint32_t req_id)
+{
+    m_request_id = req_id;
+    m_has_request_id = true;
+}
+
+bool protocol_response::has_request_id(void) const
+{
+    return m_has_request_id;
+}
+
+uint32_t protocol_response::get_request_id(void) const
+{
+    return m_request_id;
 }
 
 void protocol_response::incr_hits(void)
@@ -188,6 +208,8 @@ void protocol_response::clear(void)
     m_total_len = 0;
     m_hits = 0;
     m_error = 0;
+    m_request_id = 0;
+    m_has_request_id = false;
     m_top_array_len = -1;
     m_elem_hits.clear();
 }
@@ -1960,6 +1982,8 @@ class abstract_protocol *protocol_factory(enum PROTOCOL_TYPE type)
         return new memcache_binary_protocol();
     } else if (type == PROTOCOL_MEMCACHE_META) {
         return new memcache_meta_protocol();
+    } else if (type == PROTOCOL_AKVP) {
+        return new akvp_protocol();
     } else {
         benchmark_error_log("Error: unknown protocol type: %d.\n", type);
         return NULL;

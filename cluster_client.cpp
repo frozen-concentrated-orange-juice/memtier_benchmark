@@ -49,6 +49,7 @@
 #include <algorithm>
 
 #include "cluster_client.h"
+#include "akvp_protocol.h"
 #include "command_meta.h"
 #include "memtier_benchmark.h"
 #include "obj_gen.h"
@@ -130,6 +131,8 @@ static std::atomic<bool> g_txn_pin_ask_warned(false);
 
 cluster_client::cluster_client(client_group *group) :
         client(group),
+        m_partition_count(MAX_CLUSTER_HSLOT + 1),
+        m_akvp_premixed_seed(akvp_rapidhash_premix_seed(AKVP_DEFAULT_HASH_SEED)),
         m_txn_pinned_conn_id(-1),
         m_txn_observed_rotation_seq(0),
         m_txn_staged_key_index(0),
@@ -423,12 +426,12 @@ void cluster_client::build_mget_slot_cache()
                             "(cap %u keys/slot)...\n",
                             key_min, key_max, cap);
 
-        cache->slot_keys.assign(MAX_CLUSTER_HSLOT + 1, std::vector<unsigned long long>());
+        cache->slot_keys.assign(m_partition_count, std::vector<unsigned long long>());
 
         unsigned int filled_slots = 0;
-        for (unsigned long long idx = key_min; idx <= key_max && filled_slots < MAX_CLUSTER_HSLOT + 1; idx++) {
+        for (unsigned long long idx = key_min; idx <= key_max && filled_slots < m_partition_count; idx++) {
             m_obj_gen->generate_key(idx);
-            unsigned int slot = calc_hslot_crc16_cluster(m_obj_gen->get_key(), m_obj_gen->get_key_len());
+            unsigned int slot = calc_key_partition(m_obj_gen->get_key(), m_obj_gen->get_key_len());
             if (cache->slot_keys[slot].size() < cap) {
                 cache->slot_keys[slot].push_back(idx);
                 if (cache->slot_keys[slot].size() == cap) filled_slots++;
@@ -439,21 +442,21 @@ void cluster_client::build_mget_slot_cache()
 
         // Count slots that ended up with at least one key (informational).
         unsigned int populated = 0;
-        for (unsigned int s = 0; s <= MAX_CLUSTER_HSLOT; s++) {
+        for (unsigned int s = 0; s < m_partition_count; s++) {
             if (!cache->slot_keys[s].empty()) populated++;
         }
-        benchmark_error_log("MGET slot cache built: %u/%u slots populated.\n", populated, MAX_CLUSTER_HSLOT + 1);
+        benchmark_error_log("MGET slot cache built: %u/%u slots populated.\n", populated, m_partition_count);
     }
     pthread_mutex_unlock(&cache->mutex);
 
     // Per-thread cursor: one entry per slot, sized to match the shared table.
-    m_mget_slot_cursor.assign(MAX_CLUSTER_HSLOT + 1, 0);
+    m_mget_slot_cursor.assign(m_partition_count, 0);
 
     // Conn→slot mapping depends on topology: rebuild on every refresh.
     m_mget_conn_slots.assign(num_conns, std::vector<unsigned int>());
     m_mget_conn_slot_cursor.assign(num_conns, 0);
 
-    for (unsigned int slot = 0; slot <= MAX_CLUSTER_HSLOT; slot++) {
+    for (unsigned int slot = 0; slot < m_partition_count; slot++) {
         if (cache->slot_keys[slot].empty()) continue;
         // Resolve the slot to the primary producer.
         unsigned int cid = slot_primary_conn_id(slot);
@@ -806,7 +809,8 @@ std::vector<cluster_endpoint_info> cluster_client::build_topology_snapshot() con
     std::vector<std::vector<std::pair<int, int> > > group_ranges(m_shard_groups.size());
     unsigned int run_group = UINT_MAX;
     int run_start = 0;
-    for (int s = 0; s <= MAX_CLUSTER_HSLOT; s++) {
+    const int max_partition = static_cast<int>(m_partition_count) - 1;
+    for (int s = 0; s <= max_partition; s++) {
         unsigned int g = (s < (int) m_slot_to_shard_group.size()) ? m_slot_to_shard_group[s] : UINT_MAX;
         if (g != run_group) {
             if (run_group != UINT_MAX && run_group < group_ranges.size())
@@ -816,7 +820,7 @@ std::vector<cluster_endpoint_info> cluster_client::build_topology_snapshot() con
         }
     }
     if (run_group != UINT_MAX && run_group < group_ranges.size())
-        group_ranges[run_group].push_back(std::make_pair(run_start, MAX_CLUSTER_HSLOT));
+        group_ranges[run_group].push_back(std::make_pair(run_start, max_partition));
 
     // Coalesce by distinct endpoint (host:port). A single node commonly owns
     // many disjoint slot ranges (striped layouts), each a separate shard_group
@@ -1014,8 +1018,229 @@ static bool cluster_slots_host(const bulk_el *host, const std::string &sender_ho
     return true;
 }
 
+unsigned int cluster_client::calc_key_partition(const char *key, size_t length) const
+{
+    if (m_config->protocol == PROTOCOL_AKVP) {
+        const uint16_t tcount = (m_partition_count > 0 && m_partition_count <= 0xFFFFu)
+                                    ? static_cast<uint16_t>(m_partition_count)
+                                    : 1;
+        return akvp_tablet_for_key_premixed(m_akvp_premixed_seed, key, length, tcount);
+    }
+    return calc_hslot_crc16_cluster(key, length);
+}
+
+static std::string akvp_format_node_host(const akvp_topology_node &node, const std::string &sender_host)
+{
+    if (node.is_wildcard_ip()) return sender_host;
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%u.%u.%u.%u", static_cast<unsigned int>(node.client_ip[0]),
+             static_cast<unsigned int>(node.client_ip[1]), static_cast<unsigned int>(node.client_ip[2]),
+             static_cast<unsigned int>(node.client_ip[3]));
+    return std::string(buf);
+}
+
+bool cluster_client::handle_akvp_topology(unsigned int conn_id)
+{
+    if (conn_id >= m_connections.size()) return false;
+    akvp_protocol *proto = static_cast<akvp_protocol *>(m_connections[conn_id]->get_protocol());
+    if (proto == NULL || !proto->has_cluster_topology()) {
+        benchmark_error_log("warning: AKVP TOPOLOGY: empty topology reply; ignoring\n");
+        return false;
+    }
+
+    const akvp_topology topo = proto->get_topology();
+    if (topo.tablet_count == 0 || topo.nodes.empty() || topo.tablets.empty()) {
+        benchmark_error_log("warning: AKVP TOPOLOGY: zero nodes or tablets; ignoring\n");
+        return false;
+    }
+
+    const char *sender_address = m_connections[conn_id]->get_address();
+    const std::string sender_host = sender_address ? sender_address : "";
+
+    const unsigned long prev_connections_size = m_connections.size();
+    std::vector<bool> close_sc(prev_connections_size, true);
+
+    std::vector<unsigned int> new_slot_map(topo.tablet_count, UINT_MAX);
+    std::vector<shard_group> new_groups;
+    std::map<std::pair<shard_connection *, std::vector<shard_connection *> >, unsigned int> group_dedupe;
+
+    // Pre-scan all endpoints advertised as a tablet leader so shared endpoints
+    // (symmetric RF>1 clusters where every shard leads some tablets and follows
+    // others) retain role_primary while still serving follower reads when
+    // --read-preference != primary.
+    std::set<std::pair<std::string, std::string> > leader_endpoints;
+    for (size_t i = 0; i < topo.tablets.size(); i++) {
+        const akvp_topology_tablet &t = topo.tablets[i];
+        if (t.leader_node_idx >= topo.nodes.size()) continue;
+        const akvp_topology_node &ln = topo.nodes[t.leader_node_idx];
+        const uint16_t lport = ln.port_for_shard(t.leader_shard_id, topo.per_shard_ports);
+        if (lport == 0) continue;
+        std::string lhost = akvp_format_node_host(ln, sender_host);
+        if (lhost.empty()) continue;
+        char pbuf[16];
+        snprintf(pbuf, sizeof(pbuf), "%u", static_cast<unsigned int>(lport));
+        leader_endpoints.insert(std::make_pair(lhost, std::string(pbuf)));
+    }
+
+    const bool enable_follower_reads = (m_config->read_preference != rp_primary);
+    bool any_valid_tablet = false;
+
+    for (size_t i = 0; i < topo.tablets.size(); i++) {
+        const akvp_topology_tablet &t = topo.tablets[i];
+        if (t.tablet_id >= topo.tablet_count || t.leader_node_idx >= topo.nodes.size()) continue;
+
+        const akvp_topology_node &ln = topo.nodes[t.leader_node_idx];
+        const uint16_t lport_num = ln.port_for_shard(t.leader_shard_id, topo.per_shard_ports);
+        if (lport_num == 0) continue;
+        std::string lhost = akvp_format_node_host(ln, sender_host);
+        if (lhost.empty()) continue;
+        char lport[16];
+        snprintf(lport, sizeof(lport), "%u", static_cast<unsigned int>(lport_num));
+
+        shard_connection *sc = NULL;
+        for (unsigned int j = 0; j < m_connections.size(); j++) {
+            if (strcmp(lhost.c_str(), m_connections[j]->get_address()) == 0 &&
+                strcmp(lport, m_connections[j]->get_port()) == 0) {
+                sc = m_connections[j];
+                if (j < prev_connections_size) close_sc[j] = false;
+                if (sc->get_connection_state() == conn_disconnected && !sc->is_reconnect_pending()) {
+                    set_shard_role(sc, role_primary);
+                    char *a = strdup(lhost.c_str());
+                    char *p = strdup(lport);
+                    connect_shard_connection(sc, a, p);
+                    free(a);
+                    free(p);
+                }
+                break;
+            }
+        }
+        if (sc == NULL) {
+            sc = create_shard_connection(m_connections[conn_id]->get_protocol());
+            set_shard_role(sc, role_primary);
+            char *a = strdup(lhost.c_str());
+            char *p = strdup(lport);
+            connect_shard_connection(sc, a, p);
+            free(a);
+            free(p);
+        }
+        set_shard_role(sc, role_primary);
+        if (sc->get_protocol() != NULL) {
+            static_cast<akvp_protocol *>(sc->get_protocol())
+                ->set_routing_params(topo.seed, topo.tablet_count, t.leader_shard_id);
+            sc->get_protocol()->set_allow_follower_read(enable_follower_reads);
+        }
+
+        // Collect readable ISR followers for this tablet (excluding the leader itself).
+        std::vector<shard_connection *> rep_conns;
+        for (size_t ri = 0; ri < t.replicas.size(); ri++) {
+            if (ri >= 32 || (t.isr_mask & (1u << ri)) == 0) continue;
+            const akvp_topology_replica &rep = t.replicas[ri];
+            if (rep.node_idx == t.leader_node_idx && rep.shard_id == t.leader_shard_id) continue;
+            if (rep.node_idx >= topo.nodes.size()) continue;
+            const akvp_topology_node &rn = topo.nodes[rep.node_idx];
+            const uint16_t rport_num = rn.port_for_shard(rep.shard_id, topo.per_shard_ports);
+            if (rport_num == 0) continue;
+            std::string rhost = akvp_format_node_host(rn, sender_host);
+            if (rhost.empty()) continue;
+            char rport[16];
+            snprintf(rport, sizeof(rport), "%u", static_cast<unsigned int>(rport_num));
+            const bool is_also_leader =
+                leader_endpoints.find(std::make_pair(rhost, std::string(rport))) != leader_endpoints.end();
+            const enum shard_role rep_role = is_also_leader ? role_primary : role_replica;
+
+            shard_connection *rsc = NULL;
+            for (unsigned int k = 0; k < m_connections.size(); k++) {
+                if (strcmp(rhost.c_str(), m_connections[k]->get_address()) == 0 &&
+                    strcmp(rport, m_connections[k]->get_port()) == 0) {
+                    rsc = m_connections[k];
+                    if (k < prev_connections_size) close_sc[k] = false;
+                    if (rsc->get_connection_state() == conn_disconnected && !rsc->is_reconnect_pending() &&
+                        !rsc->is_setup_rejected_replica()) {
+                        set_shard_role(rsc, rep_role);
+                        char *a = strdup(rhost.c_str());
+                        char *p = strdup(rport);
+                        connect_shard_connection(rsc, a, p);
+                        free(a);
+                        free(p);
+                    }
+                    break;
+                }
+            }
+            if (rsc == NULL) {
+                rsc = create_shard_connection(m_connections[conn_id]->get_protocol());
+                set_shard_role(rsc, rep_role);
+                char *a = strdup(rhost.c_str());
+                char *p = strdup(rport);
+                connect_shard_connection(rsc, a, p);
+                free(a);
+                free(p);
+            }
+            if (rsc->get_protocol() != NULL) {
+                static_cast<akvp_protocol *>(rsc->get_protocol())
+                    ->set_routing_params(topo.seed, topo.tablet_count, rep.shard_id);
+                rsc->get_protocol()->set_allow_follower_read(true);
+            }
+            if (rsc != sc) rep_conns.push_back(rsc);
+        }
+
+        std::pair<shard_connection *, std::vector<shard_connection *> > key(sc, rep_conns);
+        std::map<std::pair<shard_connection *, std::vector<shard_connection *> >, unsigned int>::iterator it =
+            group_dedupe.find(key);
+        unsigned int group_idx;
+        if (it != group_dedupe.end()) {
+            group_idx = it->second;
+        } else {
+            shard_group group;
+            group.id = static_cast<unsigned int>(new_groups.size());
+            group.primary = sc;
+            group.replicas = rep_conns;
+            group.replica_rr_cursor = 0;
+            group_idx = group.id;
+            new_groups.push_back(group);
+            group_dedupe[key] = group_idx;
+        }
+
+        new_slot_map[t.tablet_id] = group_idx;
+        any_valid_tablet = true;
+    }
+
+    if (!any_valid_tablet) {
+        benchmark_error_log("warning: AKVP TOPOLOGY: no valid tablets found; keeping prior topology\n");
+        return false;
+    }
+
+    m_partition_count = topo.tablet_count;
+    m_akvp_premixed_seed = akvp_rapidhash_premix_seed(topo.seed);
+    m_slot_to_shard_group.swap(new_slot_map);
+    m_shard_groups.swap(new_groups);
+
+    print_topology_summary();
+
+    bool retired_any = false;
+    for (unsigned int i = 0; i < prev_connections_size; i++) {
+        if (close_sc[i]) {
+            retired_any = true;
+            release_retired_connection(i);
+        }
+    }
+
+    build_mget_slot_cache();
+    m_mget_waiting_producers.clear();
+
+    if (m_config->multi_key_get > 0 || retired_any || m_txn_wait_slot != -1) {
+        for (size_t i = 0; i < m_connections.size(); i++) {
+            if (m_connections[i]->get_connection_state() != conn_disconnected) m_connections[i]->schedule_fill();
+        }
+    }
+
+    return true;
+}
+
 bool cluster_client::handle_cluster_slots(unsigned int conn_id, protocol_response *r)
 {
+    if (m_config->protocol == PROTOCOL_AKVP) {
+        return handle_akvp_topology(conn_id);
+    }
     if (conn_id >= m_connections.size()) return false;
     // Parsing can reconnect/readdress this connection. Own the sender host
     // before any topology mutation, and retain each tuple's advertised port.
@@ -1627,8 +1852,19 @@ bool cluster_client::hold_pipeline(unsigned int conn_id)
         // guard it defensively.
         const unsigned long long in_flight =
             m_reqs_generated > m_reqs_processed ? m_reqs_generated - m_reqs_processed : 0;
+        // Keep the strict 1 * pipeline * connection_count cap for pipeline == 1
+        // and for --monitor-input (whose staged commands record enqueue_time at
+        // selection). For pipelined workloads using m_key_index_pools (pipeline > 1),
+        // keys are timestamped only when drained onto the wire; a single shard
+        // refilling its own pipeline from an empty pool generates ~N * pipeline
+        // keys across all N shards, so allow 4x headroom so batches stay fully
+        // coalesced while still bounding cross-shard pool growth.
+        const bool monitor_active =
+            m_config->monitor_input != NULL ||
+            (m_config->monitor_commands != NULL && m_config->monitor_commands->size() > 0);
+        const unsigned long long budget_multiplier = (m_config->pipeline > 1 && !monitor_active) ? 4ULL : 1ULL;
         const unsigned long long in_flight_budget =
-            (unsigned long long) m_config->pipeline * (unsigned long long) m_connections.size();
+            budget_multiplier * (unsigned long long) m_config->pipeline * (unsigned long long) m_connections.size();
         if (in_flight >= in_flight_budget) {
             return true;
         }
@@ -2038,9 +2274,9 @@ unsigned int cluster_client::calc_arbitrary_key_hslot(const arbitrary_command &c
         full.append(arg.data_prefix);
         full.append(key, key_len);
         full.append(arg.data_suffix);
-        return calc_hslot_crc16_cluster(full.data(), full.size());
+        return calc_key_partition(full.data(), full.size());
     }
-    return calc_hslot_crc16_cluster(key, key_len);
+    return calc_key_partition(key, key_len);
 }
 
 get_key_response cluster_client::get_key_for_conn(unsigned int command_index, unsigned int conn_id,
@@ -2063,7 +2299,7 @@ get_key_response cluster_client::get_key_for_conn(unsigned int command_index, un
         command_index < m_config->arbitrary_commands->size()) {
         hslot = calc_arbitrary_key_hslot(get_arbitrary_command(command_index));
     } else {
-        hslot = calc_hslot_crc16_cluster(m_obj_gen->get_key(), m_obj_gen->get_key_len());
+        hslot = calc_key_partition(m_obj_gen->get_key(), m_obj_gen->get_key_len());
     }
 
     // Read-preference-aware target selection. For writes this collapses to
@@ -2246,13 +2482,21 @@ get_key_response cluster_client::get_key_for_conn(unsigned int command_index, un
 
     key_idx_pool->push(command_index);
     key_idx_pool->push(*key_index);
-    // Wake the target's bufferevent so its own fill_pipeline drains the pool.
-    // Without this, cross-shard reads/writes accumulate in the target's
-    // key_index_pool but the target stays idle (its bufferevent has no
-    // pending I/O). Under --test-time mode client::finished() advances only
-    // on completed ops, so the benchmark livelocks. Mirrors the wake-up in
-    // create_monitor_request_cluster's staged-command path.
-    m_connections[other_conn_id]->schedule_fill();
+    // Wake the target connection only when it actually needs a fill:
+    //  - it is idle or paused (no in-flight response will arrive to drive its
+    //    fill_pipeline), or
+    //  - it has room in its pipeline AND enough pooled requests to top up its
+    //    remaining pipeline slots in a single coalesced write.
+    // Avoid waking a sibling that already has requests in flight on every
+    // cross-shard push, which fragments pipelined traffic into 1-op writes.
+    shard_connection *other = m_connections[other_conn_id];
+    const int raw_pending = other->get_pending_resp();
+    const unsigned int other_pending = raw_pending > 0 ? (unsigned int) raw_pending : 0U;
+    const size_t other_pooled = key_idx_pool->size() / 2;
+    if (other_pending == 0 || other->is_bev_paused() ||
+        (other_pending < m_config->pipeline && other_pooled >= (size_t) (m_config->pipeline - other_pending))) {
+        other->schedule_fill();
+    }
     return available_for_other_conn;
 }
 
@@ -2841,7 +3085,7 @@ bool cluster_client::create_monitor_request_cluster(unsigned int command_index, 
     if (temp_cmd.command_args.size() >= 2) {
         const std::string &key = temp_cmd.command_args[1].data;
         if (!key.empty()) {
-            uint32_t slot = calc_hslot_crc16_cluster(key.c_str(), key.size());
+            uint32_t slot = calc_key_partition(key.c_str(), key.size());
             // Same primaries-only resolution as the prior m_slot_to_shard
             // read; the shard_group indirection is invisible at this site.
             unsigned int shard = slot_primary_conn_id(slot);
@@ -3000,7 +3244,7 @@ bool cluster_client::retry_after_redirect(unsigned int conn_id, request *req)
 
     unsigned int target = conn_id;
     if (req->m_key && req->m_key_len > 0) {
-        unsigned int hslot = calc_hslot_crc16_cluster(req->m_key, req->m_key_len);
+        unsigned int hslot = calc_key_partition(req->m_key, req->m_key_len);
         const bool is_read = classify_read(req);
         unsigned int mapped = select_target_conn(hslot, is_read);
         // select_target_conn returns UINT_MAX when strict rp_secondary finds no
@@ -3223,7 +3467,7 @@ void cluster_client::hand_off_replay_requests(unsigned int conn_id)
         } else {
             // Writes need the primary, and it serves reads too.
             if (req->m_key && req->m_key_len > 0) {
-                target = slot_primary_conn_id(calc_hslot_crc16_cluster(req->m_key, req->m_key_len));
+                target = slot_primary_conn_id(calc_key_partition(req->m_key, req->m_key_len));
             }
             if (target >= m_connections.size() || target == conn_id) {
                 drop_reason = "no-slot-owner-for-replay";
@@ -3474,7 +3718,7 @@ void cluster_client::handle_response(unsigned int conn_id, struct timeval timest
             assert(request != NULL);
             unsigned int primary_target = UINT_MAX;
             if (m_config->retry_on_error && !m_config->transaction && request->m_key && request->m_key_len > 0) {
-                unsigned int hslot = calc_hslot_crc16_cluster(request->m_key, request->m_key_len);
+                unsigned int hslot = calc_key_partition(request->m_key, request->m_key_len);
                 unsigned int p = slot_primary_conn_id(hslot);
                 if (p != UINT_MAX && p != conn_id && p < m_connections.size() &&
                     m_connections[p]->get_connection_state() == conn_connected) {
